@@ -46,6 +46,150 @@ function resumeAudioAnalysis() {
   return Promise.resolve();
 }
 
+// ============================================================
+//  系统「正在播放」集成 —— macOS 控制中心 / 键盘媒体键 / 锁屏控件
+// ------------------------------------------------------------
+//  Chromium 把网页的 Web Media Session 直接映射到 macOS 的
+//  MPNowPlayingInfoCenter + MPRemoteCommandCenter，所以不需要任何原生代码
+//  （Electron 42 带的就是这套，控制中心里能看到 App 图标即证明通道已通）。
+//  四个开关分别决定控制中心里显示什么：
+//    · 只播 <audio>、不设 metadata → 只有播放/暂停，标题回退成 App 名；
+//    · 没注册 previoustrack / nexttrack → 上一首/下一首是灰的、按了没反应；
+//    · setMetadata 给了 title/artist/artwork → 标题、歌手、封面才出来；
+//    · setPositionState 给了 duration/position → 进度条可拖、可跳转。
+//  「只有开始和暂停能用、歌名不显示」= 后三个开关一个都没打开。
+// ============================================================
+var mediaSessionHandlersBound = false;
+var mediaSessionArtworkMemo = { src: '', artwork: [] };
+var mediaSessionPositionAt = 0;
+
+function mediaSessionSupported() {
+  return typeof navigator !== 'undefined'
+    && !!navigator.mediaSession
+    && typeof window.MediaMetadata === 'function';
+}
+
+// 封面 URL：远端图床有防盗链、国内直连也不稳，统一走本地 /api/cover 代理；
+// 自定义封面是 data URL，原样交给系统（取不到就只是没图，不影响标题/歌手）。
+function mediaSessionArtworkFor(song) {
+  if (!song) return [];
+  var raw = '';
+  try { raw = typeof songCoverSrc === 'function' ? songCoverSrc(song, 512) : (song.cover || ''); } catch (e) { raw = ''; }
+  if (!raw) return [];
+  var src = raw;
+  if (raw.indexOf('data:') !== 0) {
+    var proxied = '';
+    try { proxied = typeof coverProxySrc === 'function' ? coverProxySrc(raw) : ''; } catch (e) { proxied = ''; }
+    src = proxied || raw;
+    // 系统在浏览器进程里自己取图，相对路径解析不到，必须补成绝对 URL
+    if (!/^https?:\/\//i.test(src) && typeof location !== 'undefined') {
+      src = location.origin + (src.charAt(0) === '/' ? '' : '/') + src;
+    }
+  }
+  if (mediaSessionArtworkMemo.src === src) return mediaSessionArtworkMemo.artwork;
+  mediaSessionArtworkMemo = {
+    src: src,
+    artwork: [{ src: src, sizes: '512x512', type: /\.png($|\?)/i.test(src) ? 'image/png' : 'image/jpeg' }]
+  };
+  return mediaSessionArtworkMemo.artwork;
+}
+
+// 注册系统媒体键 / 控制中心按钮的回调。
+// 注意：注册了哪个动作，系统才点亮哪个按钮 —— 这是上一首/下一首不生效的根因。
+function installMediaSessionHandlers() {
+  if (!mediaSessionSupported()) return false;
+  if (mediaSessionHandlersBound) return true;
+  var ms = navigator.mediaSession;
+  function set(action, handler) {
+    // 个别动作在旧内核上不存在，抛错就当没这个能力，不影响其他键
+    try { ms.setActionHandler(action, handler); } catch (e) {}
+  }
+  set('play', function(){ if (!audio || audio.paused || audio.ended) togglePlay(); });
+  set('pause', function(){ if (audio && !audio.paused) togglePlay(); });
+  set('previoustrack', function(){ prevTrack(); });
+  set('nexttrack', function(){ nextTrack(); });
+  set('stop', function(){
+    if (!audio) return;
+    try { fadeOutAndPauseAudio(); } catch (e) { try { audio.pause(); } catch (e2) {} }
+    try { audio.currentTime = 0; } catch (e) {}
+  });
+  set('seekbackward', function(details){ mediaSessionSeekBy(-(details && details.seekOffset ? details.seekOffset : 10)); });
+  set('seekforward', function(details){ mediaSessionSeekBy(details && details.seekOffset ? details.seekOffset : 10); });
+  set('seekto', function(details){ if (details && details.seekTime != null) mediaSessionSeekTo(details.seekTime); });
+  mediaSessionHandlersBound = true;
+  return true;
+}
+
+function mediaSessionSeekTo(seconds) {
+  if (!audio) return;
+  var target = Number(seconds);
+  if (!isFinite(target) || target < 0) return;
+  var duration = Number(audio.duration);
+  if (isFinite(duration) && duration > 0) target = Math.min(target, duration);
+  try { audio.currentTime = target; } catch (e) { return; }
+  mediaSessionPositionAt = 0;   // 让下一次回写立刻发生，进度条不留旧位置
+  try { updatePlaybackProgressUi(); } catch (e) {}
+  mediaSessionSyncPosition(true);
+}
+
+function mediaSessionSeekBy(delta) {
+  if (!audio) return;
+  mediaSessionSeekTo((Number(audio.currentTime) || 0) + (Number(delta) || 0));
+}
+
+// 切歌时调用：标题 / 歌手 / 专辑 / 封面
+function mediaSessionSyncMetadata(song) {
+  if (!installMediaSessionHandlers()) return;
+  var track = song || (currentIdx >= 0 ? playQueue[currentIdx] : null);
+  if (!track) {
+    try { navigator.mediaSession.metadata = null; } catch (e) {}
+    return;
+  }
+  var title = String(track.name || track.title || '').trim() || 'BhandsMusic';
+  var artist = String(track.artist || '').trim();
+  if (!artist) {
+    try { artist = (typeof extractArtistNames === 'function' ? extractArtistNames(track) : []).join(' / '); } catch (e) { artist = ''; }
+  }
+  var album = '';
+  try { album = extractAlbumName(track); } catch (e) { album = ''; }
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: title,
+      artist: artist,
+      album: album,
+      artwork: mediaSessionArtworkFor(track)
+    });
+  } catch (e) {
+    console.warn('[MediaSession] metadata 设置失败:', e);
+  }
+  mediaSessionSyncPlaybackState();
+  mediaSessionSyncPosition(true);
+}
+
+function mediaSessionSyncPlaybackState() {
+  if (!mediaSessionSupported()) return;
+  var state = (audio && audio.src && !audio.paused && !audio.ended) ? 'playing' : 'paused';
+  try { navigator.mediaSession.playbackState = state; } catch (e) {}
+}
+
+// 进度回写：setPositionState 参数非法会抛 TypeError，所以每次都要夹紧。
+// timeupdate 大约 4Hz，节流到 1s 一次，控制中心够用又不白烧 CPU。
+function mediaSessionSyncPosition(force) {
+  if (!mediaSessionSupported() || !audio) return;
+  var duration = Number(audio.duration);
+  if (!isFinite(duration) || duration <= 0) return;
+  var now = Date.now();
+  if (!force && now - mediaSessionPositionAt < 1000) return;
+  mediaSessionPositionAt = now;
+  var position = Number(audio.currentTime) || 0;
+  position = Math.max(0, Math.min(position, duration));
+  var rate = Number(audio.playbackRate);
+  if (!isFinite(rate) || rate <= 0) rate = 1;
+  try {
+    navigator.mediaSession.setPositionState({ duration: duration, playbackRate: rate, position: position });
+  } catch (e) {}
+}
+
 function ensureUiSfxContext() {
   var AudioContextCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextCtor) return null;
@@ -788,6 +932,9 @@ function syncPlaybackStateFromAudioEvent(reason) {
   if (!isPlaying) hideLoading();
   if (reason === 'play' || reason === 'playing') switchPlaybackVisualToEmily();
   forcePlaybackControlsInteractive();
+  // 控制中心的播放/暂停态跟随真实音频事件（含播完、切歌中断、系统暂停）
+  mediaSessionSyncPlaybackState();
+  if (isPlaying) mediaSessionSyncPosition(true);
 }
 
 function isPlaybackRecursionError(err) {
@@ -886,6 +1033,8 @@ async function playQueueAt(idx, opts) {
     document.getElementById('thumb-artist').textContent = song.artist;
     updateControlTrackInfo(song);
     document.getElementById('thumb-wrap').classList.add('visible');
+    // 控制中心 / 锁屏的标题、歌手、封面在这里同步（切歌时 ui 一更新就跟着更新）
+    mediaSessionSyncMetadata(song);
   });
   markPlayPhase('lyric-prep');
   safePlaybackStep('lyric-prep', function(){
@@ -1268,6 +1417,11 @@ async function attemptAudioPlay(opts) {
       await resumeAudioAnalysis();
       switchPlaybackVisualToEmily();
       playing = true; setPlayIcon(true);
+      // 起声这一刻再推一次：控制中心的「正在播放」会话是随播放建立的，
+      // 之前设的 metadata 若发生在会话建立前，靠这一次补齐（幂等，代价可忽略）
+      mediaSessionSyncMetadata();
+      mediaSessionSyncPlaybackState();
+      mediaSessionSyncPosition(true);
     if (opts.fade !== false) startPlaybackFadeIn();
     else restorePlaybackGain();
     // cuefield：真正起声后调度准备下一首的自动过渡

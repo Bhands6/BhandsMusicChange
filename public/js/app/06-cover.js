@@ -812,6 +812,8 @@ function setCustomCoverForCurrent(dataUrl, opts) {
   safeRenderQueuePanel('custom-cover-apply', { scrollCurrent: miniQueueOpen });
   safeShelfRebuild('custom-cover-apply');
   updateCustomCoverButton();
+  // 系统「正在播放」里的封面跟着换（自定义封面是 data URL，系统取不到就只是没图）
+  if (typeof mediaSessionSyncMetadata === 'function') mediaSessionSyncMetadata(song);
   showToast(song ? (!hasKey ? '封面已应用' : (saved ? '封面已保存' : '封面已应用，存储空间不足')) : '已应用临时封面');
 }
 function updateCustomCoverButton() {
@@ -855,6 +857,7 @@ function clearCustomCoverForCurrent() {
   safeRenderQueuePanel('custom-cover-clear', { scrollCurrent: miniQueueOpen });
   safeShelfRebuild('custom-cover-clear');
   updateCustomCoverButton();
+  if (typeof mediaSessionSyncMetadata === 'function') mediaSessionSyncMetadata(song);
   showToast('已恢复默认封面');
 }
 function searchLooksLikeSameTitleCover(song, nq, name, album, raw, originalArtistMatch, sourceIndex) {

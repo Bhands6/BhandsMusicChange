@@ -808,6 +808,13 @@ function bindPlaybackProgressEvents(audioEl) {
   audioEl.addEventListener('timeupdate', throttledLastSessionPositionSave);
   // cuefield 自动混音触发器：进度更新时检查是否到达过渡点
   if (typeof tickCuefieldAutoMix === 'function') audioEl.addEventListener('timeupdate', tickCuefieldAutoMix);
+  // 系统「正在播放」进度条：timeupdate 走节流，元数据/时长/跳转变化时强制回写
+  if (typeof mediaSessionSyncPosition === 'function') {
+    audioEl.addEventListener('timeupdate', function(){ mediaSessionSyncPosition(false); });
+    ['loadedmetadata', 'durationchange', 'seeked', 'playing'].forEach(function(name){
+      audioEl.addEventListener(name, function(){ mediaSessionSyncPosition(true); });
+    });
+  }
 }
 function emitProgressDragParticles(x, y) {
   var now = performance.now();
